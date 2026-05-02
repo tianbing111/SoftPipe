@@ -539,7 +539,7 @@ class ThresholdParallelDecoder(ParallelDecoder):
         return batch_offsets
         
 
-    def decode_uniform(self, logits, block_start, block_end, x, active_index, embedding_layer, prev_embeddings=None, iter_threshold=None, top_k=1):
+    def decode_uniform(self, logits, block_start, block_end, x, active_index, embedding_layer, prev_embeddings=None, iter_threshold=None, top_k=1, return_info=False, acceptance_threshold=0.9):
         """ Decode the logits in the same block of multiple samples.
             Added functionality: Compute and return soft embeddings for specified positions.
         """
@@ -576,7 +576,7 @@ class ThresholdParallelDecoder(ParallelDecoder):
         
         # Get the maximum confidence for each token in the current block
         # Condition 1: all active tokens in the block have confidence > 0.9
-        if (max_probs[active_index] >= 0.9).all():
+        if (max_probs[active_index] >= acceptance_threshold).all():
             Breakflag = True
         # Condition 2: if not, check whether nothing changed
         elif not changed_mask.any():
@@ -585,7 +585,23 @@ class ThresholdParallelDecoder(ParallelDecoder):
         else:
             Breakflag = False
         
+        info = None
+        if return_info:
+            info = {
+                "x0": x0.detach().clone(),
+                "max_probs": max_probs.detach().clone(),
+                "max_indices": max_indices.detach().clone(),
+                "high_conf_index": high_conf_index.detach().clone(),
+                "changed_mask": changed_mask.detach().clone(),
+                "mask_index_before": mask_index.detach().clone(),
+                "mask_index_after": (curr_x == self.mask_id).detach().clone(),
+                "active_index": active_index.detach().clone(),
+                "breakflag": bool(Breakflag),
+            }
+
         if Breakflag:
+            if return_info:
+                return Breakflag, prev_embeddings, info
             return Breakflag, prev_embeddings
 
         
@@ -607,6 +623,8 @@ class ThresholdParallelDecoder(ParallelDecoder):
         if not soft_cond.any():
             if self._should_sync_across_ranks():
                 broadcast_if_needed(base_embeds.data)
+            if return_info:
+                return Breakflag, base_embeds, info
             return Breakflag, base_embeds
         
         # 3. Compute soft embeddings by mixing Top-K tokens with the mask token
@@ -664,7 +682,8 @@ class ThresholdParallelDecoder(ParallelDecoder):
         if self._should_sync_across_ranks():
             broadcast_if_needed(base_embeds.data)
 
-
+        if return_info:
+            return Breakflag, base_embeds, info
         return Breakflag, base_embeds
 
 

@@ -41,6 +41,8 @@ def torch_all_reduce(tensor):
 sglang_distributed.tensor_model_parallel_all_reduce = torch_all_reduce
 import numpy as np
 
+FLOWBLOCK_ATTENTION_PROFILER = None
+
 def torch_all_gather(input_: torch.Tensor) -> torch.Tensor:
     # trace_stack = traceback.format_stack()
     # for i, frame in enumerate(trace_stack):
@@ -708,6 +710,7 @@ class LLaDA2Attention(nn.Module):
         alt_stream: Optional[torch.cuda.Stream] = None,
     ):
         super().__init__()
+        self.layer_id = layer_id
         self.hidden_size = config.hidden_size
         self.total_num_heads = config.num_attention_heads
         self.total_kv_heads = config.num_key_value_heads
@@ -869,6 +872,9 @@ class LLaDA2Attention(nn.Module):
         if attention_mask is not None:
             if len(attention_mask.shape)==3:
                 attention_mask = attention_mask.unsqueeze(1)
+        profiler = FLOWBLOCK_ATTENTION_PROFILER
+        if profiler is not None:
+            profiler.record(self.layer_id, q, k, attention_mask)
         # This code is used to eliminate the impact of cache padding, but with vary cache length, the impact is 
         # limited and has little drop in score. We leave it here for potential future use if there is accuracy issue
         # if past_key_values is not None:

@@ -28,7 +28,7 @@ from dinfer.model.modeling_llada2_moe_sglang import LLaDA2SGLangLM
 from dinfer.decoding.diffusion_runner import ModelRunner
 from dinfer.model import LLaDAMoeModelLM, LLaDAModelLM, LLaDA2MoeModelLM
 from dinfer import BlockIteratorFactory, KVCacheFactory
-from dinfer import ThresholdParallelDecoder,CreditThresholdParallelDecoder, HierarchyDecoder, BlockWiseDiffusionLLM, IterSmoothDiffusionLLM, VicinityCacheDiffusionLLM, IterSmoothWithVicinityCacheDiffusionLLM, BlockDiffusionLLM    
+from dinfer import ThresholdParallelDecoder,CreditThresholdParallelDecoder, HierarchyDecoder, BlockWiseDiffusionLLM, IterSmoothDiffusionLLM, VicinityCacheDiffusionLLM, IterSmoothWithVicinityCacheDiffusionLLM, BlockDiffusionLLM, FlowBlockDiffusionLLM    
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.layers.moe import initialize_moe_config
 from dataclasses import dataclass
@@ -41,6 +41,49 @@ os.environ['TOKENIZERS_PARALLELISM'] = 'false'
 
 bucket_size = 32
 used_buckets = []
+
+def as_bool(value):
+    if isinstance(value, bool):
+        return value
+    return str(value).lower() in ("1", "true", "yes", "y")
+
+def parse_int_list(value):
+    if isinstance(value, (list, tuple)):
+        return [int(x) for x in value]
+    return [int(x) for x in str(value).replace(",", ";").split(";") if str(x).strip()]
+
+def load_reference_blocks(path):
+    if not path or str(path).lower() == "none":
+        return {}
+    if not os.path.exists(path):
+        print(f"[WARNING] phase1 reference blocks not found: {path}")
+        return {}
+    refs = {}
+    with open(path, "r") as f:
+        for line in f:
+            if not line.strip():
+                continue
+            item = json.loads(line)
+            refs[int(item["sample_index"])] = {
+                int(block["block_id"]): block for block in item.get("blocks", [])
+            }
+    return refs
+
+def add_cross_w_drift(trace, sample_index, reference_blocks):
+    refs = reference_blocks.get(int(sample_index), {})
+    for block in trace.get("blocks", []):
+        ref = refs.get(int(block["block_id"]))
+        if ref is None:
+            block["cross_w_drift"] = None
+            continue
+        cur_tokens = block.get("committed_tokens", [])
+        ref_tokens = ref.get("committed_tokens", [])
+        n = min(len(cur_tokens), len(ref_tokens))
+        if n == 0:
+            block["cross_w_drift"] = 0.0
+            continue
+        same = sum(1 for a, b in zip(cur_tokens[:n], ref_tokens[:n]) if a == b)
+        block["cross_w_drift"] = 1.0 - same / n
 
 def cut_eos(data, eos_id=156892):
     eos_indices = (data[0] == eos_id).nonzero(as_tuple=True)[0]
@@ -91,7 +134,15 @@ def run_benchmark(world_size, rank, gpu_id, tokenizer, args):
     model = model.to(device)
     input_lengths = [inp.size(-1) for inp in all_input_ids]
     max_length = max(input_lengths)+args.gen_len
-    model = ModelRunner(model, device, server_args=server_args, max_length=max_length)
+    model = ModelRunner(
+        model,
+        device,
+        server_args=server_args,
+        max_length=max_length,
+        block_length=args.block_length,
+        enable_cuda_graph=as_bool(args.use_cudagraph),
+        enable_compile=as_bool(args.use_compile),
+    )
     
     batch_size = args.batch_size
 
@@ -131,7 +182,31 @@ def run_benchmark(world_size, rank, gpu_id, tokenizer, args):
                 dllm = BlockWiseDiffusionLLM(model, decoder, BlockIteratorFactory(start_block_align=True), cache_factory=cache_factory, early_stop=True, use_shift=args.use_shift)
     else:
         print("BlockDiffusionLLM")
-        dllm = BlockDiffusionLLM(model, decoder, BlockIteratorFactory(start_block_align=True, use_block_diffusion=True), cache_factory=cache_factory, early_stop=True, maximum_unroll=4, expected_tpf=4, backend='sglang')
+        if args.phase1_enable:
+            print(
+                "FlowBlockDiffusionLLM",
+                "W=", args.phase1_window_size,
+                "gated=", args.phase1_confidence_gated_spawn,
+                "profile_attention=", args.phase1_profile_attention,
+            )
+            dllm = FlowBlockDiffusionLLM(
+                model,
+                decoder,
+                BlockIteratorFactory(start_block_align=True, use_block_diffusion=True),
+                cache_factory=cache_factory,
+                early_stop=True,
+                maximum_unroll=4,
+                expected_tpf=4,
+                backend='sglang',
+                phase1_window_size=args.phase1_window_size,
+                phase1_confidence_gated_spawn=args.phase1_confidence_gated_spawn,
+                phase1_spawn_threshold=args.phase1_spawn_threshold,
+                phase1_commit_threshold=args.phase1_commit_threshold,
+                phase1_profile_attention=args.phase1_profile_attention,
+                phase1_attention_layers=parse_int_list(args.phase1_attention_layers),
+            )
+        else:
+            dllm = BlockDiffusionLLM(model, decoder, BlockIteratorFactory(start_block_align=True, use_block_diffusion=True), cache_factory=cache_factory, early_stop=True, maximum_unroll=4, expected_tpf=4, backend='sglang')
         # dllm = BlockDiffusionLLM(model, decoder, BlockIteratorFactory(start_block_align=True), cache_factory=cache_factory, early_stop=True)
 
     
@@ -144,6 +219,8 @@ def run_benchmark(world_size, rank, gpu_id, tokenizer, args):
 
     sorted_input_ids = all_input_ids
     sorted_padded_gen_lens = padded_gen_lens
+    phase1_traces = []
+    reference_blocks = load_reference_blocks(args.phase1_reference_blocks_path) if args.phase1_enable else {}
 
     for wi in range(1):
         outputs = []
@@ -158,6 +235,7 @@ def run_benchmark(world_size, rank, gpu_id, tokenizer, args):
         fpss = []
         total_token = 0
         token_numbers = []
+        sample_times = []
         total_time = 0
         for i in iterator:   
             input_ids = sorted_input_ids[i:i+batch_size]
@@ -177,6 +255,14 @@ def run_benchmark(world_size, rank, gpu_id, tokenizer, args):
             nfe = dllm.num_forwards - prev_forwards
             inner_stop = time.time()
             sample_time = inner_stop - inner_start
+            if args.phase1_enable and rank == 0:
+                traces = getattr(dllm, "last_generation_metrics", [])
+                for j, trace in enumerate(traces[:input_ids.shape[0]]):
+                    trace = dict(trace)
+                    trace["sample_index"] = int(i + j)
+                    trace["nfe"] = int(nfe)
+                    add_cross_w_drift(trace, i + j, reference_blocks)
+                    phase1_traces.append(trace)
             for j in range(input_ids.shape[0]):
                 outputs.append(out[j].unsqueeze(0))
             total_forward += nfe
@@ -186,6 +272,7 @@ def run_benchmark(world_size, rank, gpu_id, tokenizer, args):
                 token_number = int((out[j]!=156892).sum() - sorted_input_ids[i+j].shape[1])
                 batch_token_number += token_number
                 token_numbers.append(token_number)
+                sample_times.append(sample_time)
             tpf = batch_token_number/nfe/batch_size
             tps = batch_token_number/sample_time
             fps = nfe/sample_time
@@ -230,10 +317,25 @@ def run_benchmark(world_size, rank, gpu_id, tokenizer, args):
         with open (filename, 'w') as f:
             for i in range(len(answers)):
                 answer = answers[i]
-                json.dump({'answer': answer, 'generated_length': token_numbers[i], 'tpf':tpfs[i//batch_size], 'tps':tpss[i//batch_size], 'fps':fpss[i//batch_size], }, f)
+                json.dump({
+                    'answer': answer,
+                    'generated_length': token_numbers[i],
+                    'request_latency_s': sample_times[i],
+                    'sample_time': sample_times[i],
+                    'tpf': tpfs[i//batch_size],
+                    'tps': tpss[i//batch_size],
+                    'fps': fpss[i//batch_size],
+                }, f)
                 f.write('\n')
         with open(args.speed_path, 'a+') as f:
             print( args.config, args.parallel_decoding, args.threshold, args.prefix_look, args.batch_size, args.block_length, total_forward, stop-start, total_token / len(all_input_ids), total_forward/total_time, total_token/total_time, total_token/total_forward, sum(padded_gen_lens)/total_forward, np.mean(fpss), np.mean(tpss), np.mean(tpfs), file=f)
+        if args.phase1_enable:
+            trace_path = os.path.join(os.path.dirname(args.save_path), "flowblock_blocks_rank_0.jsonl")
+            with open(trace_path, "w") as f:
+                for item in phase1_traces:
+                    json.dump(item, f)
+                    f.write("\n")
+            print(f"phase1_trace_path: {trace_path}")
 
 
 @dataclass
@@ -269,6 +371,14 @@ class EvalConfig:
     batch_size: int = 1
     save_samples: bool = False
     speed_path: str = ''
+    phase1_enable: bool = False
+    phase1_window_size: int = 1
+    phase1_confidence_gated_spawn: bool = False
+    phase1_spawn_threshold: float = 0.7
+    phase1_commit_threshold: float = 0.9
+    phase1_profile_attention: bool = False
+    phase1_attention_layers: str = '0;24;55'
+    phase1_reference_blocks_path: str = ''
 
 def set_seed(seed):
     torch.manual_seed(seed)
@@ -313,6 +423,14 @@ class DInferEvalHarness(LM):
         use_shift = False,
         model_type = 'llada2',
         save_samples = False,
+        phase1_enable = False,
+        phase1_window_size = 1,
+        phase1_confidence_gated_spawn = False,
+        phase1_spawn_threshold = 0.7,
+        phase1_commit_threshold = 0.9,
+        phase1_profile_attention = False,
+        phase1_attention_layers = '0;24;55',
+        phase1_reference_blocks_path = '',
         **kwargs
     ):
 
@@ -343,7 +461,7 @@ class DInferEvalHarness(LM):
         self.use_compile = use_compile
         self.parallel = parallel
         self.use_cudagraph = use_cudagraph
-        self.gpus = str(gpus)
+        self.gpus = gpus
         self.prefix_look = prefix_look
         self.after_look = after_look
         self.use_bd = use_bd
@@ -351,6 +469,14 @@ class DInferEvalHarness(LM):
         self.use_shift = use_shift
         self.model_type = model_type
         self.save_samples = save_samples
+        self.phase1_enable = as_bool(phase1_enable)
+        self.phase1_window_size = int(phase1_window_size)
+        self.phase1_confidence_gated_spawn = as_bool(phase1_confidence_gated_spawn)
+        self.phase1_spawn_threshold = float(phase1_spawn_threshold)
+        self.phase1_commit_threshold = float(phase1_commit_threshold)
+        self.phase1_profile_attention = as_bool(phase1_profile_attention)
+        self.phase1_attention_layers = phase1_attention_layers
+        self.phase1_reference_blocks_path = phase1_reference_blocks_path
 
         if self.model_type == 'llada2': 
             self.mask_id = 156895
@@ -571,8 +697,8 @@ class DInferEvalHarness(LM):
     
         procs = []
         answers = []
-        gpus = [int(gpu) for gpu in self.gpus.split(';')]
-        args = {"gpu": gpus, "batch_size": self.batch_size, "model_name": self.model_path, "gen_len": self.gen_length, "block_length": self.block_length, "prefix_look": self.prefix_look, "after_look": self.after_look, "warmup_times": self.warmup_times, "low_threshold": self.low_threshold, "threshold": self.threshold, "cont_weight": self.cont_weight, "use_credit": self.use_credit, "cache": self.cache, "parallel_decoding": self.parallel_decoding, "tp_size": self.tp_size, "save_path": self.save_path, "use_cudagraph": self.use_cudagraph, "use_compile": self.use_compile,"use_bd": self.use_bd, "use_shift": self.use_shift, "model_type": self.model_type, "vocab_size": self.vocab_size, "batch_size": self.batch_size, "speed_path": self.speed_path}
+        gpus = [int(gpu) for gpu in str(self.gpus).split(';')]
+        args = {"gpu": gpus, "batch_size": self.batch_size, "model_name": self.model_path, "gen_len": self.gen_length, "block_length": self.block_length, "prefix_look": self.prefix_look, "after_look": self.after_look, "warmup_times": self.warmup_times, "low_threshold": self.low_threshold, "threshold": self.threshold, "cont_weight": self.cont_weight, "use_credit": self.use_credit, "cache": self.cache, "parallel_decoding": self.parallel_decoding, "tp_size": self.tp_size, "save_path": self.save_path, "use_cudagraph": self.use_cudagraph, "use_compile": self.use_compile,"use_bd": self.use_bd, "use_shift": self.use_shift, "model_type": self.model_type, "vocab_size": self.vocab_size, "batch_size": self.batch_size, "speed_path": self.speed_path, "phase1_enable": self.phase1_enable, "phase1_window_size": self.phase1_window_size, "phase1_confidence_gated_spawn": self.phase1_confidence_gated_spawn, "phase1_spawn_threshold": self.phase1_spawn_threshold, "phase1_commit_threshold": self.phase1_commit_threshold, "phase1_profile_attention": self.phase1_profile_attention, "phase1_attention_layers": self.phase1_attention_layers, "phase1_reference_blocks_path": self.phase1_reference_blocks_path}
         args = EvalConfig(**args)
         args.tp_size = len(gpus)
         args.master_port = self.master_port

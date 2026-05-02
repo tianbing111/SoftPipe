@@ -1,6 +1,7 @@
 import torch
 import numpy as np
 import logging
+import math
 
 from transformers.models.layoutlmv2.modeling_layoutlmv2 import relative_position_bucket
 
@@ -23,6 +24,114 @@ def align_exp2(x: torch.Tensor):
     assert x.ndim == 0 and x.item() >= 0
     shift = 0 if x == 0 else int(torch.floor(torch.log2(x.to(torch.float64)))) + 1
     return 1 << shift
+
+
+class FlowBlockAttentionProfiler:
+    """Collect coarse attention entropy for FlowBlock Phase 1 profiling."""
+    def __init__(self, layer_ids, block_length):
+        self.layer_ids = set(int(x) for x in layer_ids)
+        self.block_length = int(block_length)
+        self.records = []
+        self._context = None
+
+    def begin_step(self, active_left, active_right, x_data, mask_id, forward_left=None):
+        active_left = int(active_left)
+        active_right = int(active_right)
+        forward_left = active_left if forward_left is None else int(forward_left)
+        active_tokens = x_data[:, active_left:active_right]
+        active_mask = active_tokens == mask_id
+
+        q_positions = torch.arange(forward_left, active_right, device=x_data.device)
+        if active_right - active_left > self.block_length:
+            q_select = q_positions >= active_left + self.block_length
+        else:
+            q_select = q_positions >= active_left
+        if not q_select.any():
+            q_select = q_positions >= active_left
+
+        self._context = {
+            "forward_left": forward_left,
+            "active_left": active_left,
+            "active_right": active_right,
+            "q_select": q_select,
+            "active_mask": active_mask[0].detach().clone(),
+        }
+
+    def record(self, layer_id, q, k, attention_mask):
+        if layer_id not in self.layer_ids or self._context is None:
+            return
+        with torch.no_grad():
+            q_select = self._context["q_select"]
+            if q_select.numel() != q.shape[2]:
+                return
+            q_sub = q[:1, :, q_select, :].detach().to(torch.float32)
+            k_sub = k[:1].detach().to(torch.float32)
+            scores = torch.matmul(q_sub, k_sub.transpose(-2, -1)) / math.sqrt(q_sub.shape[-1])
+
+            if attention_mask is not None:
+                mask = attention_mask[:1, :, q_select, :].bool()
+                scores = scores.masked_fill(~mask, torch.finfo(scores.dtype).min)
+
+            attn = torch.softmax(scores, dim=-1)
+            key_len = attn.shape[-1]
+            forward_left = self._context["forward_left"]
+            active_left = self._context["active_left"]
+            active_right = self._context["active_right"]
+            active_mask = self._context["active_mask"].to(attn.device)
+            active_len = active_mask.numel()
+            forward_len = active_right - forward_left
+            active_offset = active_left - forward_left
+            tail_start = max(key_len - forward_len, 0)
+            active_tail_start = tail_start + active_offset
+            active_key = torch.zeros(key_len, dtype=torch.bool, device=attn.device)
+            active_key[active_tail_start:active_tail_start + active_len] = True
+            active_window_mask = torch.zeros(key_len, dtype=torch.bool, device=attn.device)
+            visible_active_len = max(min(active_len, key_len - active_tail_start), 0)
+            if visible_active_len > 0:
+                active_window_mask[active_tail_start:active_tail_start + visible_active_len] = active_mask[:visible_active_len]
+            frozen_key = torch.zeros(key_len, dtype=torch.bool, device=attn.device)
+            frozen_key[:min(active_left, key_len)] = True
+            if active_offset > 0:
+                frozen_key[tail_start:tail_start + active_offset] = True
+            categories = {
+                "frozen": frozen_key,
+                "active_soft": active_key & (~active_window_mask),
+                "mask": active_key & active_window_mask,
+            }
+            record = {
+                "layer": int(layer_id),
+                "active_left": active_left,
+                "active_right": self._context["active_right"],
+            }
+            category_masses = []
+            for name, key_mask in categories.items():
+                key_mask = key_mask.to(attn.device)
+                count = int(key_mask.sum().item())
+                if count == 0:
+                    record[f"{name}_mass"] = 0.0
+                    record[f"{name}_entropy"] = 0.0
+                    continue
+                weights = attn[..., key_mask]
+                mass_per_query = weights.sum(dim=-1)
+                mass = mass_per_query.mean()
+                probs = weights / (mass_per_query.unsqueeze(-1) + 1e-12)
+                entropy = -(probs * torch.log(probs + 1e-12)).sum(dim=-1)
+                if count > 1:
+                    entropy = entropy / math.log(count)
+                record[f"{name}_mass"] = float(mass.item())
+                record[f"{name}_entropy"] = float(entropy.mean().item())
+                category_masses.append(mass)
+
+            if category_masses:
+                masses = torch.stack(category_masses)
+                masses = masses / (masses.sum() + 1e-12)
+                category_entropy = -(masses * torch.log(masses + 1e-12)).sum()
+                if len(category_masses) > 1:
+                    category_entropy = category_entropy / math.log(len(category_masses))
+                record["category_entropy"] = float(category_entropy.item())
+            else:
+                record["category_entropy"] = 0.0
+            self.records.append(record)
 
 class DiffusionLLM:
     """ Diffusion LLM inference
@@ -1400,5 +1509,411 @@ class BlockDiffusionLLM(DiffusionLLM):
 
 
 
+class FlowBlockDiffusionLLM(BlockDiffusionLLM):
+    """Phase 1 soft-state wavefront decoder for DMax block diffusion.
 
+    The cache contract is explicit: tokens before active_left are frozen, the
+    active window is recomputed every step, and tokens to the right of the
+    active window are not admitted into the cache.
+    """
+    def __init__(
+        self,
+        model,
+        decoder,
+        iterator_factory,
+        cache_factory,
+        early_stop=True,
+        maximum_unroll=1,
+        expected_tpf=15,
+        backend='vllm',
+        mini_batch_size=4,
+        prefilling_limit=128,
+        use_naive_batching=True,
+        phase1_window_size=2,
+        phase1_confidence_gated_spawn=False,
+        phase1_spawn_threshold=0.7,
+        phase1_commit_threshold=0.9,
+        phase1_profile_attention=False,
+        phase1_attention_layers=None,
+    ):
+        super().__init__(
+            model,
+            decoder,
+            iterator_factory,
+            cache_factory,
+            early_stop=early_stop,
+            maximum_unroll=maximum_unroll,
+            expected_tpf=expected_tpf,
+            backend=backend,
+            mini_batch_size=mini_batch_size,
+            prefilling_limit=prefilling_limit,
+            use_naive_batching=use_naive_batching,
+        )
+        self.phase1_window_size = max(int(phase1_window_size), 1)
+        self.phase1_confidence_gated_spawn = bool(phase1_confidence_gated_spawn)
+        self.phase1_spawn_threshold = float(phase1_spawn_threshold)
+        self.phase1_commit_threshold = float(phase1_commit_threshold)
+        self.phase1_profile_attention = bool(phase1_profile_attention)
+        if phase1_attention_layers is None:
+            phase1_attention_layers = (0, 24, 55)
+        self.phase1_attention_layers = tuple(int(x) for x in phase1_attention_layers)
+        self.last_generation_metrics = []
+        self.generate = self.flowblock_generate
 
+    def _get_embedding_layer(self):
+        if hasattr(self.model, "model") and hasattr(self.model.model, "model"):
+            return self.model.model.model.word_embeddings
+        return self.model.model.word_embeddings
+
+    def _make_block_locs(self, first_block_start, total_length, block_length):
+        locs = []
+        for start in range(first_block_start, total_length, block_length):
+            locs.append(BlockLoc(start, min(start + block_length, total_length)))
+        return locs
+
+    def _new_block_state(self, x, loc):
+        return {
+            "active_index": (x[:, loc.start:loc.end] == self.decoder.mask_id).clone(),
+            "embeddings": None,
+            "steps": 0,
+            "first_exposed_top1": None,
+            "first_exposed_confidence": None,
+            "latest_info": None,
+            "breakflag": False,
+            "frontier_confidence": 0.0,
+        }
+
+    def _frontier_confidence(self, info):
+        active_index = info["active_index"]
+        mask_after = info["mask_index_after"] & active_index
+        max_probs = info["max_probs"]
+        values = []
+        for row in range(mask_after.shape[0]):
+            open_positions = torch.nonzero(mask_after[row], as_tuple=False)
+            if open_positions.numel() > 0:
+                values.append(max_probs[row, open_positions[0].item()])
+            else:
+                active_probs = max_probs[row][active_index[row]]
+                if active_probs.numel() > 0:
+                    values.append(active_probs.min())
+        if not values:
+            return 1.0
+        return float(torch.stack(values).min().item())
+
+    def _commit_metric(self, block_id, loc, state, x):
+        committed = x[:, loc.start:loc.end].detach().clone()
+        active_index = state["active_index"]
+        first_top1 = state["first_exposed_top1"]
+        first_conf = state["first_exposed_confidence"]
+        if first_top1 is not None and active_index.any():
+            same = (first_top1[active_index] == committed[active_index]).to(torch.float32)
+            self_stabilization_rate = float(same.mean().item())
+        else:
+            self_stabilization_rate = 1.0
+
+        active_tokens = committed[active_index].detach().cpu().tolist()
+        first_tokens = first_top1[active_index].detach().cpu().tolist() if first_top1 is not None and active_index.any() else []
+        first_conf_values = first_conf[active_index].detach().to(torch.float32).cpu().tolist() if first_conf is not None and active_index.any() else []
+        return {
+            "block_id": int(block_id),
+            "start": int(loc.start),
+            "end": int(loc.end),
+            "steps_to_commit": int(state["steps"]),
+            "self_stabilization_rate": self_stabilization_rate,
+            "committed_tokens": active_tokens,
+            "first_exposed_top1": first_tokens,
+            "first_exposed_confidence": first_conf_values,
+            "frontier_confidence_at_commit": float(state["frontier_confidence"]),
+        }
+
+    def _install_attention_profiler(self, profiler):
+        try:
+            from dinfer.model import modeling_llada2_moe_sglang
+            modeling_llada2_moe_sglang.FLOWBLOCK_ATTENTION_PROFILER = profiler
+        except Exception:
+            pass
+
+    def _get_flowblock_active_attn_mask(
+        self,
+        batch_size,
+        active_left,
+        active_right,
+        block_length,
+        cache_length,
+        device,
+    ):
+        """SGLang tail-aligned block-causal mask for an active FlowBlock window."""
+        window_len = active_right - active_left
+        tail_start = cache_length - window_len
+        attn_mask = torch.ones(
+            batch_size,
+            window_len,
+            cache_length,
+            device=device,
+            dtype=torch.bool,
+        )
+        for rel_start in range(0, window_len, block_length):
+            rel_end = min(rel_start + block_length, window_len)
+            allowed_tail_end = tail_start + rel_end
+            attn_mask[:, rel_start:rel_end, allowed_tail_end:cache_length] = False
+        return attn_mask
+
+    def _drop_downstream_kv(self, past_key_values, downstream_length):
+        if downstream_length <= 0:
+            return past_key_values
+        if isinstance(past_key_values, (list, tuple)):
+            return [past_key_value[:, :, :-downstream_length] for past_key_value in past_key_values]
+        if hasattr(past_key_values, "_data"):
+            past_key_values._data = past_key_values._data[:, :, :, :, :-downstream_length]
+            return past_key_values
+        return past_key_values
+
+    def _spawn_until_ready(self, active_states, block_locs, left_idx, right_idx, x, fixed_fill=False):
+        while right_idx < len(block_locs) and right_idx - left_idx < self.phase1_window_size:
+            if self.phase1_confidence_gated_spawn and not fixed_fill and active_states:
+                rightmost = active_states[right_idx - 1]
+                if rightmost["frontier_confidence"] < self.phase1_spawn_threshold:
+                    break
+            loc = block_locs[right_idx]
+            self.decoder.block_init(x[:, loc.start:loc.end], right_idx)
+            active_states[right_idx] = self._new_block_state(x, loc)
+            right_idx += 1
+        return right_idx
+
+    @torch.no_grad()
+    def flowblock_generate(self, prompt, gen_length=128, block_length=128):
+        if self.phase1_window_size == 1 and not self.phase1_confidence_gated_spawn:
+            start_forwards = self.diff_iteration.num_forwards
+            out = super().naive_batching_generate_uniform(prompt, gen_length, block_length)
+            total_forwards = self.diff_iteration.num_forwards - start_forwards
+
+            prompt_non_mask = int((prompt != self.decoder.mask_id).sum(dim=-1).min().item())
+            first_block_start = (prompt_non_mask // block_length) * block_length
+            ref_x = torch.full(
+                (prompt.shape[0], out.shape[1]),
+                self.decoder.mask_id,
+                dtype=torch.long,
+                device=out.device,
+            )
+            copy_len = min(prompt.shape[1], out.shape[1])
+            ref_x[:, :copy_len] = prompt[:, :copy_len].to(out.device)
+            block_metrics = []
+            for block_id, start in enumerate(range(first_block_start, out.shape[1], block_length)):
+                end = min(start + block_length, out.shape[1])
+                active_index = ref_x[:, start:end] == self.decoder.mask_id
+                committed = out[:, start:end]
+                committed_tokens = committed[active_index].detach().cpu().tolist()
+                block_metrics.append({
+                    "block_id": int(block_id),
+                    "start": int(start),
+                    "end": int(end),
+                    "steps_to_commit": None,
+                    "self_stabilization_rate": None,
+                    "committed_tokens": committed_tokens,
+                    "first_exposed_top1": [],
+                    "first_exposed_confidence": [],
+                    "frontier_confidence_at_commit": None,
+                })
+            generated_tokens = int((out[0] != self.decoder.eos_id).sum().item() - prompt.shape[1])
+            self.last_generation_metrics = [{
+                "mode": "flowblock_phase1_w1_dmax_reference",
+                "window_size": 1,
+                "gated_spawn": False,
+                "spawn_threshold": float(self.phase1_spawn_threshold),
+                "commit_threshold": float(self.phase1_commit_threshold),
+                "block_length": int(block_length),
+                "total_forward_calls": int(total_forwards),
+                "generated_tokens": int(max(generated_tokens, 0)),
+                "tpf_system": float(max(generated_tokens, 0) / total_forwards) if total_forwards > 0 else 0.0,
+                "blocks": block_metrics,
+                "attention_entropy": [],
+            }]
+            return out
+
+        batch_size = prompt.shape[0]
+        prompt_length = prompt.shape[1]
+        num_blocks = (prompt_length + gen_length + block_length - 1) // block_length
+        total_length = num_blocks * block_length
+        new_gen_length = total_length - prompt_length
+
+        mask_length = (max(self.cache_factory.max_length, prompt_length + gen_length) + block_length - 1) // block_length * block_length
+        attn_mask_num_blocks = mask_length // block_length
+        bd_attn_mask = self._get_bd_attn_mask(batch_size, attn_mask_num_blocks, block_length)
+        pos_ids = self._get_pos_ids(batch_size, total_length, self.model.device)
+
+        x = TokenArray(prompt, new_gen_length, self.decoder.mask_id, self.decoder.eos_id, self.model.device)
+        it = self.iterator_factory.create(x, block_length)
+        first_block_start = it._get_first_block_start()
+        block_locs = self._make_block_locs(first_block_start, total_length, block_length)
+        kv_cache = self.cache_factory.create()
+
+        prefill_length = max((first_block_start // block_length) * block_length, block_length)
+        self.block_runner.prefill(
+            self.model,
+            x[:, :prefill_length],
+            kv_cache,
+            pos_ids[:, :prefill_length],
+            bd_attn_mask[:, :prefill_length, :prefill_length],
+            self.prefilling_limit,
+            block_length,
+        )
+
+        embedding_layer = self._get_embedding_layer()
+        start_forwards = self.diff_iteration.num_forwards
+        self.diff_iteration.iter_no = 0
+        left_idx = 0
+        right_idx = 0
+        active_states = {}
+        block_metrics = []
+        terminated = False
+        kv_refresh_forwards = 0
+        kv_refresh_piggyback_blocks = 0
+        pending_refresh_locs = []
+        profiler = None
+        if self.phase1_profile_attention:
+            profiler = FlowBlockAttentionProfiler(self.phase1_attention_layers, block_length)
+        self._install_attention_profiler(profiler)
+
+        try:
+            right_idx = self._spawn_until_ready(
+                active_states,
+                block_locs,
+                left_idx,
+                right_idx,
+                x,
+                fixed_fill=not self.phase1_confidence_gated_spawn,
+            )
+            while left_idx < len(block_locs) and active_states and not terminated:
+                active_left = block_locs[left_idx].start
+                active_right = block_locs[right_idx - 1].end
+                # Match DMax cross_block_update: carry committed blocks in the
+                # next main forward, use only active-block logits, and then
+                # write the committed tail KV back into the frozen prefix.
+                refresh_left = pending_refresh_locs[0].start if pending_refresh_locs else active_left
+                refresh_length = active_left - refresh_left
+                forward_left = refresh_left
+                forward_right = active_right
+                window_len = active_right - active_left
+                forward_len = forward_right - forward_left
+
+                kv_cache.extend_cache(forward_right)
+                past_key_values, replace_position = kv_cache.get_key_values(forward_left, forward_right)
+
+                embed_chunks = []
+                for loc in pending_refresh_locs:
+                    embed_chunks.append(embedding_layer(x[:, loc.start:loc.end]))
+                for idx in range(left_idx, right_idx):
+                    loc = block_locs[idx]
+                    state = active_states[idx]
+                    if state["embeddings"] is None:
+                        embed_chunks.append(embedding_layer(x[:, loc.start:loc.end]))
+                    else:
+                        embed_chunks.append(state["embeddings"])
+                window_embeddings = _contiguous(torch.cat(embed_chunks, dim=1))
+
+                if profiler is not None:
+                    profiler.begin_step(active_left, active_right, x.data, self.decoder.mask_id, forward_left=forward_left)
+
+                if self.backend == "sglang":
+                    active_attn_mask = self._get_flowblock_active_attn_mask(
+                        batch_size,
+                        forward_left,
+                        forward_right,
+                        block_length,
+                        kv_cache.past_key_values._data.shape[4],
+                        x.data.device,
+                    )
+                else:
+                    active_attn_mask = bd_attn_mask[:, forward_left:forward_right, :forward_right]
+
+                output = self.model(
+                    None,
+                    inputs_embeds=window_embeddings,
+                    position_ids=_contiguous(pos_ids[:, forward_left:forward_right]),
+                    use_cache=True,
+                    past_key_values=past_key_values,
+                    attention_mask=active_attn_mask,
+                    replace_position=(0, 0) if self.backend == 'sglang' else replace_position,
+                )
+                logits = output.logits
+                self.diff_iteration.num_forwards += 1
+                self.diff_iteration.iter_no += 1
+
+                if refresh_length > 0:
+                    refreshed_past_key_values = self._drop_downstream_kv(output.past_key_values, window_len)
+                    kv_cache.range_update(refreshed_past_key_values, 0, active_left, refresh_length)
+                    kv_refresh_piggyback_blocks += len(pending_refresh_locs)
+                    pending_refresh_locs = []
+
+                for idx in range(left_idx, right_idx):
+                    loc = block_locs[idx]
+                    offset = loc.start - forward_left
+                    state = active_states[idx]
+                    breakflag, embeddings, info = self.decoder.decode_uniform(
+                        logits[:, offset:offset + (loc.end - loc.start)],
+                        loc.start,
+                        loc.end,
+                        x,
+                        state["active_index"],
+                        embedding_layer,
+                        prev_embeddings=state["embeddings"],
+                        iter_threshold=self.decoder.threshold,
+                        return_info=True,
+                        acceptance_threshold=self.phase1_commit_threshold,
+                    )
+                    state["embeddings"] = embeddings
+                    state["steps"] += 1
+                    state["latest_info"] = info
+                    state["breakflag"] = bool(breakflag)
+                    if state["steps"] >= block_length:
+                        state["breakflag"] = True
+                    state["frontier_confidence"] = self._frontier_confidence(info)
+                    if state["first_exposed_top1"] is None:
+                        state["first_exposed_top1"] = info["max_indices"].detach().clone()
+                        state["first_exposed_confidence"] = info["max_probs"].detach().clone()
+
+                committed_any = False
+                committed_blocks = []
+                while left_idx in active_states and active_states[left_idx]["breakflag"]:
+                    loc = block_locs[left_idx]
+                    state = active_states[left_idx]
+                    block_metrics.append(self._commit_metric(left_idx, loc, state, x))
+                    committed_blocks.append((left_idx, loc))
+                    committed_any = True
+                    eos_idx = torch.any(x[:, loc.start:loc.end] == self.decoder.eos_id, dim=1)
+                    if self.early_stop:
+                        x[eos_idx, loc.end:] = self.decoder.eos_id
+                    del active_states[left_idx]
+                    left_idx += 1
+                    if self.early_stop and torch.all(eos_idx):
+                        terminated = True
+                        break
+
+                if committed_any:
+                    pending_refresh_locs.extend(committed_loc for _, committed_loc in committed_blocks)
+
+                if not terminated:
+                    right_idx = self._spawn_until_ready(active_states, block_locs, left_idx, right_idx, x)
+
+        finally:
+            self._install_attention_profiler(None)
+
+        total_forwards = self.diff_iteration.num_forwards - start_forwards
+        generated_tokens = int((x.data[0] != self.decoder.eos_id).sum().item() - prompt.shape[1])
+        self.last_generation_metrics = [{
+            "mode": "flowblock_phase1",
+            "window_size": int(self.phase1_window_size),
+            "gated_spawn": bool(self.phase1_confidence_gated_spawn),
+            "spawn_threshold": float(self.phase1_spawn_threshold),
+            "commit_threshold": float(self.phase1_commit_threshold),
+            "block_length": int(block_length),
+            "total_forward_calls": int(total_forwards),
+            "kv_refresh_forwards": int(kv_refresh_forwards),
+            "kv_refresh_piggyback_blocks": int(kv_refresh_piggyback_blocks),
+            "generated_tokens": int(max(generated_tokens, 0)),
+            "tpf_system": float(max(generated_tokens, 0) / total_forwards) if total_forwards > 0 else 0.0,
+            "blocks": block_metrics,
+            "attention_entropy": profiler.records if profiler is not None else [],
+        }]
+        logger.info(f'The number of diffusion iterations: {self.num_forwards}')
+        return x.get_generated_tokens()
