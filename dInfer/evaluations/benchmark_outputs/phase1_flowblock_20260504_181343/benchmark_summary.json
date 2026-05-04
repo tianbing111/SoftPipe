@@ -1,0 +1,139 @@
+{
+  "timestamp": "2026-05-04T21:52:17.066503",
+  "benchmark_dir": "/root/SoftPipe/dInfer/evaluations/benchmark_outputs/phase1_flowblock_20260504_181343",
+  "task": "gsm8k_llada_mini",
+  "methods": [
+    {
+      "method": "DMax-Math",
+      "method_key": "dmax_math",
+      "avg_request_latency_s": 1.622,
+      "avg_tpf": 5.4819,
+      "avg_tps": 211.6075,
+      "avg_fps": 38.5949,
+      "accuracy": 91.3333,
+      "correct": 274,
+      "total": 300,
+      "num_samples": 300
+    },
+    {
+      "method": "FlowBlock Fixed W=1",
+      "method_key": "flowblock_fixed_w1",
+      "avg_request_latency_s": 1.6295,
+      "avg_tpf": 5.4987,
+      "avg_tps": 214.2333,
+      "avg_fps": 38.9424,
+      "accuracy": 92.0,
+      "correct": 276,
+      "total": 300,
+      "num_samples": 300
+    },
+    {
+      "method": "FlowBlock Fixed W=2",
+      "method_key": "flowblock_fixed_w2",
+      "avg_request_latency_s": 1.1984,
+      "avg_tpf": 7.1275,
+      "avg_tps": 274.4819,
+      "avg_fps": 38.4986,
+      "accuracy": 90.0,
+      "correct": 270,
+      "total": 300,
+      "num_samples": 300
+    },
+    {
+      "method": "FlowBlock Fixed W=4",
+      "method_key": "flowblock_fixed_w4",
+      "avg_request_latency_s": 1.0622,
+      "avg_tpf": 7.803,
+      "avg_tps": 275.2778,
+      "avg_fps": 35.2741,
+      "accuracy": 92.6667,
+      "correct": 278,
+      "total": 300,
+      "num_samples": 300
+    },
+    {
+      "method": "FlowBlock Gated W=2",
+      "method_key": "flowblock_gated_w2",
+      "avg_request_latency_s": 1.4908,
+      "avg_tpf": 6.2356,
+      "avg_tps": 235.6936,
+      "avg_fps": 37.7703,
+      "accuracy": 92.6667,
+      "correct": 278,
+      "total": 300,
+      "num_samples": 300
+    },
+    {
+      "method": "FlowBlock Gated W=4",
+      "method_key": "flowblock_gated_w4",
+      "avg_request_latency_s": 1.3813,
+      "avg_tpf": 6.2938,
+      "avg_tps": 239.6116,
+      "avg_fps": 38.0504,
+      "accuracy": 92.3333,
+      "correct": 277,
+      "total": 300,
+      "num_samples": 300
+    },
+    {
+      "method": "flowblock_sft_fixed_w1",
+      "method_key": "flowblock_sft_fixed_w1",
+      "avg_request_latency_s": 1.6069,
+      "avg_tpf": 5.4,
+      "avg_tps": 212.9782,
+      "avg_fps": 39.3958,
+      "accuracy": 93.0,
+      "correct": 279,
+      "total": 300,
+      "num_samples": 300
+    },
+    {
+      "method": "flowblock_sft_fixed_w2",
+      "method_key": "flowblock_sft_fixed_w2",
+      "avg_request_latency_s": 1.0621,
+      "avg_tpf": 7.2997,
+      "avg_tps": 278.6463,
+      "avg_fps": 38.1696,
+      "accuracy": 92.6667,
+      "correct": 278,
+      "total": 300,
+      "num_samples": 300
+    },
+    {
+      "method": "flowblock_sft_fixed_w4",
+      "method_key": "flowblock_sft_fixed_w4",
+      "avg_request_latency_s": 0.9995,
+      "avg_tpf": 7.9083,
+      "avg_tps": 281.9365,
+      "avg_fps": 35.6373,
+      "accuracy": 90.0,
+      "correct": 270,
+      "total": 300,
+      "num_samples": 300
+    },
+    {
+      "method": "flowblock_sft_gated_w2",
+      "method_key": "flowblock_sft_gated_w2",
+      "avg_request_latency_s": 1.4163,
+      "avg_tpf": 6.2107,
+      "avg_tps": 233.7492,
+      "avg_fps": 37.6131,
+      "accuracy": 91.6667,
+      "correct": 275,
+      "total": 300,
+      "num_samples": 300
+    },
+    {
+      "method": "flowblock_sft_gated_w4",
+      "method_key": "flowblock_sft_gated_w4",
+      "avg_request_latency_s": 1.281,
+      "avg_tpf": 6.284,
+      "avg_tps": 238.2924,
+      "avg_fps": 37.8907,
+      "accuracy": 93.3333,
+      "correct": 280,
+      "total": 300,
+      "num_samples": 300
+    }
+  ]
+}

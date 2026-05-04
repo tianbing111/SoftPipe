@@ -176,8 +176,13 @@ benchmark/mmlu/data
 benchmark/mmlu/data.tar
 benchmark/llava_bench/images
 benchmark/llava_bench/mme_pack
-*.jsonl
+# *.jsonl  # Disabled: need to keep benchmark output jsonl files
 tmp*.txt
+
+# SoftPipe: large directories (model checkpoints, training data)
+dFactory/llada2_mini_flowblock_sft_outputs/
+dFactory/hf_data/
+dFactory/my_data_flowblock/postprocess_train.jsonl
 
 # Plots
 *.pdf

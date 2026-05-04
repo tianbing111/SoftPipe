@@ -5,6 +5,9 @@ set -x
 export TOKENIZERS_PARALLELISM=false
 export TORCH_NCCL_AVOID_RECORD_STREAMS=1
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+export PYTHONPATH="${SCRIPT_DIR}:${SCRIPT_DIR}/tasks:${PYTHONPATH:-}"
+
 NNODES=${NNODES:=1}
 NPROC_PER_NODE=${NPROC_PER_NODE:=$(nvidia-smi --list-gpus | wc -l)}
 NODE_RANK=${NODE_RANK:=0}

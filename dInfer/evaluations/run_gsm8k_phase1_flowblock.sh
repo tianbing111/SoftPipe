@@ -2,10 +2,11 @@
 ###############################################################################
 # run_gsm8k_phase1_flowblock.sh
 #
-# GSM8K-only benchmark for three schemes:
-#   1. flowblock_phase1  - DMax checkpoint + Phase 1 soft-state wavefront
-#   2. dmax_math         - original DMax-Math baseline
-#   3. llada2_mini       - original LLaDA-2.0-mini baseline
+# GSM8K-only benchmark for four schemes:
+#   1. flowblock_phase1      - DMax checkpoint + Phase 1 soft-state wavefront
+#   2. flowblock_sft_phase1  - FlowBlockSFT checkpoint + Phase 1 wavefront
+#   3. dmax_math             - original DMax-Math baseline
+#   4. llada2_mini           - original LLaDA-2.0-mini baseline
 #
 # Per-method summary includes the existing TPS plus average request latency
 # collected from per-sample generation wall time.
@@ -25,6 +26,7 @@
 # Usage:
 #   bash run_gsm8k_phase1_flowblock.sh all
 #   bash run_gsm8k_phase1_flowblock.sh flowblock_phase1 /path/to/DMax /path/to/LLaDA "0;1" 2
+#   bash run_gsm8k_phase1_flowblock.sh flowblock_sft_phase1
 #
 # Useful env overrides:
 #   NUM_SAMPLES=50
@@ -36,6 +38,10 @@
 
 set -euo pipefail
 
+# 杀掉已有的 GPU 占用程序，释放显存给评估使用
+pkill -9 -f gpu_occupier 2>/dev/null && echo "[INFO] 已终止残留的 gpu_occupier 进程" || true
+sleep 2
+
 export HF_ALLOW_CODE_EVAL=1
 export HF_DATASETS_TRUST_REMOTE_CODE=1
 export TRANSFORMERS_TRUST_REMOTE_CODE=1
@@ -46,7 +52,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 export PYTHONPATH="${SCRIPT_DIR}/../python:${PYTHONPATH:-}"
 
 DEFAULT_DMAX_MATH_PATH="${DMAX_MODEL_PATH:-/path/to/local_saved_model/DMax-Math-16B/}"
-DEFAULT_LLADA2_MINI_PATH="${LLADA_MODEL_PATH:-/path/to/LLaDA2.0-mini/LLaDA2.0-mini/}"
+DEFAULT_FlowBlockSFT_MATH_PATH="${FlowBlockSFT_MODEL_PATH:-/path/to/local_saved_model/FlowBlockSFT-Math-16B/}"
+DEFAULT_LLADA2_MINI_PATH="${LLADA_MODEL_PATH:-/path/to//path/to/local_saved_model/LLaDA2.0-mini/}"
 
 DEFAULT_GPUS="${GPUS:-0}"
 DEFAULT_TP_SIZE="${TP_SIZE:-1}"
@@ -64,12 +71,12 @@ MODEL_TYPE="llada2"
 MASTER_PORT_BASE="${MASTER_PORT:-23458}"
 SAVE_SAMPLES=True
 BATCH_SIZE=1
-NUM_SAMPLES="${NUM_SAMPLES:-50}"
-FLOWBLOCK_WINDOWS="${FLOWBLOCK_WINDOWS-1}"
+NUM_SAMPLES="${NUM_SAMPLES:-300}"
+FLOWBLOCK_WINDOWS="${FLOWBLOCK_WINDOWS-1 2 4}"
 FLOWBLOCK_GATED_WINDOWS="${FLOWBLOCK_GATED_WINDOWS-2 4}"
-SPAWN_THRESHOLD="${SPAWN_THRESHOLD:-0.7}"
-COMMIT_THRESHOLD="${COMMIT_THRESHOLD:-0.9}"
-PROFILE_ATTENTION="${PROFILE_ATTENTION:-False}"
+SPAWN_THRESHOLD="${SPAWN_THRESHOLD:-0.6}"
+COMMIT_THRESHOLD="${COMMIT_THRESHOLD:-0.8}"
+PROFILE_ATTENTION="${PROFILE_ATTENTION:-False}" 
 ATTENTION_LAYERS="${ATTENTION_LAYERS:-0;24;55}"
 
 if [[ "${PROFILE_ATTENTION}" =~ ^([Tt]rue|1|[Yy]es)$ ]]; then
@@ -91,10 +98,11 @@ usage() {
     echo "Usage: bash $0 <method> [dmax_model_path] [llada_model_path] [gpus] [tp_size]"
     echo ""
     echo "Methods:"
-    echo "  flowblock_phase1   Run FlowBlock fixed-W and gated-spawn sweeps"
-    echo "  dmax_math          Run original DMax-Math"
-    echo "  llada2_mini        Run original LLaDA-2.0-mini"
-    echo "  all                Run all three schemes"
+    echo "  flowblock_phase1       Run FlowBlock fixed-W and gated-spawn sweeps (DMax ckpt)"
+    echo "  flowblock_sft_phase1   Run FlowBlock fixed-W and gated-spawn sweeps (FlowBlockSFT ckpt)"
+    echo "  dmax_math              Run original DMax-Math"
+    echo "  llada2_mini            Run original LLaDA-2.0-mini"
+    echo "  all                    Run all four schemes"
     exit 1
 }
 
@@ -117,7 +125,35 @@ restore_decoding() {
     fi
 }
 
-trap restore_decoding EXIT
+# ---------------------------------------------------------------------------
+# EXIT 钩子：先恢复 decoding 目录，然后启动 GPU 占用程序（与
+# run_flowblock_sft.sh 对称）。即便评估中途异常退出也会执行，确保 GPU 资源不被
+# 系统回收。
+# ---------------------------------------------------------------------------
+GPU_OCCUPIER="/opt/redaccel/examples/gpu_occupier"
+
+on_exit() {
+    local code=$?
+    restore_decoding
+    if [[ -x "${GPU_OCCUPIER}" ]]; then
+        if [[ "${code}" -eq 0 ]]; then
+            echo "[INFO] 评估成功完成 (exit_code=0)，启动 GPU 占用程序..."
+        else
+            echo "[WARN] 评估异常退出 (exit_code=${code})，仍然启动 GPU 占用程序..."
+        fi
+        # 评估阶段 run_eval 把 CUDA_VISIBLE_DEVICES 限制成单卡（默认 0），
+        # 这里需要让 occupier 占满 8 卡，所以显式覆盖。
+        export CUDA_VISIBLE_DEVICES="0,1,2,3,4,5,6,7"
+        echo "[INFO] GPU 占用程序已启动 (CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES}): ${GPU_OCCUPIER}"
+        echo "[INFO] 如需停止请执行: pkill -f gpu_occupier"
+        exec "${GPU_OCCUPIER}"
+    else
+        echo "[WARN] GPU 占用程序不存在或无执行权限: ${GPU_OCCUPIER}"
+        echo "[INFO] 评估已结束 (exit_code=${code})，请手动处理 GPU 资源"
+    fi
+}
+
+trap on_exit EXIT
 
 next_port() {
     RUN_INDEX=$((RUN_INDEX + 1))
@@ -192,6 +228,7 @@ run_eval() {
         python "${SCRIPT_DIR}/val_gsm8k.py" \
             --pred-path "${PRED_FILE}" \
             --dataset-name "gsm8k" \
+            --gt-jsonl-path "/root/datasets/gsm8k_hf/main/test.jsonl" \
             --details-path "${OUTPUT_PATH}/eval_details.jsonl" \
             ${VAL_LIMIT_ARGS} \
             2>&1 | tee "${ACCURACY_LOG}"
@@ -234,6 +271,30 @@ run_flowblock() {
     done
 }
 
+run_flowblock_sft() {
+    local SFT_PATH="${DEFAULT_FlowBlockSFT_MATH_PATH}"
+    local GPUS="$3"
+    local TP_SIZE="$4"
+    local REF_PATH=""
+
+    for W in ${FLOWBLOCK_WINDOWS}; do
+        local NAME="flowblock_sft_fixed_w${W}"
+        run_eval "${NAME}" "${SFT_PATH}" "${GPUS}" "${TP_SIZE}" "threshold" 0.5 0.0 0.3 False True "${W}" False "${REF_PATH}"
+        if [ "${W}" = "1" ]; then
+            REF_PATH="${BASE_OUTPUT_DIR}/${NAME}/${TASK}/flowblock_blocks_rank_0.jsonl"
+        fi
+    done
+
+    if [ -z "${REF_PATH}" ]; then
+        echo "[ERROR] FLOWBLOCK_WINDOWS must include W=1 to provide drift reference"
+        exit 1
+    fi
+
+    for W in ${FLOWBLOCK_GATED_WINDOWS}; do
+        run_eval "flowblock_sft_gated_w${W}" "${SFT_PATH}" "${GPUS}" "${TP_SIZE}" "threshold" 0.5 0.0 0.3 False True "${W}" True "${REF_PATH}"
+    done
+}
+
 if [ $# -lt 1 ]; then
     usage
 fi
@@ -256,9 +317,13 @@ case "${METHOD}" in
     flowblock_phase1)
         run_flowblock "${DMAX_PATH}" "${LLADA_PATH}" "${CUSTOM_GPUS}" "${CUSTOM_TP}"
         ;;
+    flowblock_sft_phase1)
+        run_flowblock_sft "${DMAX_PATH}" "${LLADA_PATH}" "${CUSTOM_GPUS}" "${CUSTOM_TP}"
+        ;;
     all)
         run_dmax "${DMAX_PATH}" "${LLADA_PATH}" "${CUSTOM_GPUS}" "${CUSTOM_TP}"
         run_flowblock "${DMAX_PATH}" "${LLADA_PATH}" "${CUSTOM_GPUS}" "${CUSTOM_TP}"
+        run_flowblock_sft "${DMAX_PATH}" "${LLADA_PATH}" "${CUSTOM_GPUS}" "${CUSTOM_TP}"
         run_llada "${DMAX_PATH}" "${LLADA_PATH}" "${CUSTOM_GPUS}" "${CUSTOM_TP}"
         ;;
     *)

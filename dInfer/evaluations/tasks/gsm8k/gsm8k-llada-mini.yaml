@@ -1,8 +1,10 @@
 tag:
   - math_word_problems
 task: gsm8k_llada_mini
-dataset_path: gsm8k
-dataset_name: main
+dataset_path: json
+dataset_name: null
+dataset_kwargs:
+  data_dir: /root/datasets/gsm8k_hf/main
 output_type: generate_until
 training_split: train
 #fewshot_split: train
